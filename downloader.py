@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from config import COOKIES_FILE, MAX_CONCURRENT_JOBS, MAX_UPLOAD_SIZE_BYTES, PROXY_URL, TEMP_DIR
+from errors import BotError, make_error
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +129,7 @@ async def _run_proc(cmd: list[str], timeout: float = SUBPROCESS_TIMEOUT_SEC) -> 
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise TimeoutError(f"Превышено время ожидания ({int(timeout)} сек).")
+        raise make_error("E302", f"subprocess timeout after {int(timeout)}s")
 
     stdout = stdout_b.decode("utf-8", errors="replace") if stdout_b else ""
     stderr = stderr_b.decode("utf-8", errors="replace") if stderr_b else ""
@@ -154,34 +155,36 @@ async def probe_media(file_path: Path) -> MediaProbe:
     return MediaProbe(duration=duration, width=width, height=height, has_audio=has_audio)
 
 
-def _friendly_ytdlp_error(stderr: str, platform: str) -> str:
+def _classify_ytdlp_error(stderr: str, platform: str) -> BotError:
     low = stderr.lower()
-    if "media not found or unavailable" in low:
-        return "Пост/Reels недоступен (возможно, закрытый аккаунт или удалён)."
+    last_err = [line.strip() for line in stderr.splitlines() if "ERROR:" in line]
+    detail = last_err[-1] if last_err else stderr[-300:]
+
+    if "media not found or unavailable" in low or "private video" in low or "video unavailable" in low:
+        return make_error("E202", detail)
+    if "file is larger than max-filesize" in low:
+        return make_error("E201", detail)
+    if "unsupported url" in low:
+        return make_error("E203", detail)
+    if "http error 429" in low or "too many requests" in low:
+        return make_error("E104", detail)
     if "sign in to confirm" in low or "not a bot" in low or "login required" in low or "cookies" in low:
         if platform == "instagram":
-            return "Instagram требует авторизацию — обнови cookies.txt на сервере."
-        if platform in {"youtube", "youtube_shorts"}:
-            return "YouTube заблокировал запрос (антибот) — нужны cookies.txt или другой прокси."
-        return "Платформа требует авторизацию (cookies.txt)."
+            return make_error("E102", detail)
+        return make_error("E101", detail)
     if platform == "instagram" and "http error 400" in low:
-        return "Instagram вернул 400 — пост недоступен (закрытый аккаунт/удалён) или лимит на этом IP."
-    if "http error 429" in low or "too many requests" in low:
-        return "Слишком много запросов с IP прокси (429) — попробуй чуть позже."
-    if "timed out" in low or "unable to download webpage" in low or "connection refused" in low or "failed to resolve" in low:
-        if not PROXY_URL:
-            return "Нет доступа к платформе с этого сервера — настрой PROXY_URL в .env."
-        return "Не удалось подключиться к платформе через прокси (таймаут/блокировка)."
-    if "file is larger than max-filesize" in low:
-        return "Файл больше 50 МБ (лимит Telegram для ботов). Попробуй скачать только аудио (/mp3)."
-    if "unsupported url" in low:
-        return "Эта ссылка не поддерживается загрузчиком."
-    if "private video" in low or "video unavailable" in low:
-        return "Видео приватное или удалено."
-    last_err = [line.strip() for line in stderr.splitlines() if "ERROR:" in line]
-    if last_err:
-        return last_err[-1].replace("ERROR:", "").strip()[:220]
-    return "Не удалось скачать медиа по этой ссылке."
+        return make_error("E102", detail)
+    if (
+        "timed out" in low
+        or "unable to download webpage" in low
+        or "unable to download api page" in low
+        or "connection refused" in low
+        or "connection reset" in low
+        or "failed to resolve" in low
+        or "unexpected_eof_while_reading" in low
+    ):
+        return make_error("E103", detail)
+    return make_error("E105", detail)
 
 
 async def _download_via_tikwm(url: str, job_dir: Path) -> tuple[Path, str, str]:
@@ -216,7 +219,7 @@ async def _download_via_tikwm(url: str, job_dir: Path) -> tuple[Path, str, str]:
                 async for chunk in vresp.content.iter_chunked(65536):
                     total += len(chunk)
                     if total > MAX_UPLOAD_SIZE_BYTES:
-                        raise RuntimeError("Видео больше 50 МБ (лимит Telegram).")
+                        raise make_error("E201", f"tikwm file > {MAX_UPLOAD_SIZE_BYTES}")
                     f.write(chunk)
 
         title = (data.get("title") or "TikTok видео").strip()
@@ -224,7 +227,12 @@ async def _download_via_tikwm(url: str, job_dir: Path) -> tuple[Path, str, str]:
         return out_path, title, author
 
 
-async def _download_via_ytdlp(url: str, job_dir: Path, mode: DownloadMode) -> tuple[Path, str, str]:
+async def _download_via_ytdlp(
+    url: str,
+    job_dir: Path,
+    mode: DownloadMode,
+    use_cookies: bool = True,
+) -> tuple[Path, str, str]:
     ffmpeg_exe = get_ffmpeg_exe()
     out_template = str(job_dir / "media.%(ext)s")
     platform = detect_platform(url)
@@ -257,9 +265,12 @@ async def _download_via_ytdlp(url: str, job_dir: Path, mode: DownloadMode) -> tu
     if PROXY_URL:
         cmd.extend(["--proxy", PROXY_URL])
 
-    cookies = get_active_cookies()
+    cookies = get_active_cookies() if use_cookies else None
     if cookies:
-        cmd.extend(["--cookies", str(cookies)])
+        # Копируем cookies.txt в папку задачи, чтобы yt-dlp никогда не перезаписывал мастер-файл
+        job_cookies = job_dir / "cookies.txt"
+        shutil.copy2(cookies, job_cookies)
+        cmd.extend(["--cookies", str(job_cookies)])
 
     # Включаем JS-рантайм (deno / node) и EJS challenge solver для YouTube
     if shutil.which("deno"):
@@ -300,9 +311,8 @@ async def _download_via_ytdlp(url: str, job_dir: Path, mode: DownloadMode) -> tu
     code, stdout, stderr = await _run_proc(cmd, timeout=SUBPROCESS_TIMEOUT_SEC)
 
     if code != 0:
-        platform = detect_platform(url)
         logger.warning("yt-dlp failed (code=%s, platform=%s): %s", code, platform, stderr[-800:])
-        raise RuntimeError(_friendly_ytdlp_error(stderr, platform))
+        raise _classify_ytdlp_error(stderr, platform)
 
     title = ""
     uploader = ""
@@ -319,11 +329,15 @@ async def _download_via_ytdlp(url: str, job_dir: Path, mode: DownloadMode) -> tu
 
     # Ищем итоговый скачанный файл
     expected_ext = ".mp3" if mode == "audio" else ".mp4"
-    candidates = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+    candidates = [
+        p
+        for p in job_dir.iterdir()
+        if p.is_file() and p.name != "cookies.txt" and not p.name.endswith((".part", ".ytdl"))
+    ]
     preferred = [p for p in candidates if p.suffix.lower() == expected_ext]
     chosen = preferred[0] if preferred else (candidates[0] if candidates else None)
     if not chosen or chosen.stat().st_size == 0:
-        raise RuntimeError("Загрузчик не создал итоговый файл.")
+        raise make_error("E105", "yt-dlp produced no output file")
 
     return chosen, title, uploader
 
@@ -378,10 +392,10 @@ async def _ensure_mp4_compatible(src: Path, job_dir: Path) -> Path:
     code, _, stderr = await _run_proc(cmd, timeout=SUBPROCESS_TIMEOUT_SEC)
     if code != 0 or not out_path.exists() or out_path.stat().st_size == 0:
         logger.error("FFmpeg compress error:\n%s", stderr[-1200:])
-        raise RuntimeError("Видео превышает лимит 50 МБ и не удалось его сжать.")
+        raise make_error("E301", "ffmpeg compress failed")
 
     if out_path.stat().st_size > MAX_UPLOAD_SIZE_BYTES:
-        raise RuntimeError("Видео слишком длинное — даже после сжатия превышает 50 МБ.")
+        raise make_error("E201", f"compressed file still > {MAX_UPLOAD_SIZE_BYTES}")
 
     return out_path
 
@@ -452,10 +466,10 @@ async def _convert_to_circle(src: Path, job_dir: Path) -> Path:
     code, _, stderr = await _run_proc(cmd, timeout=SUBPROCESS_TIMEOUT_SEC)
     if code != 0 or not out_path.exists() or out_path.stat().st_size == 0:
         logger.error("FFmpeg circle error:\n%s", stderr[-1200:])
-        raise RuntimeError("Не удалось конвертировать видео в кружочек.")
+        raise make_error("E301", "ffmpeg circle conversion failed")
 
     if out_path.stat().st_size > CIRCLE_MAX_BYTES:
-        raise RuntimeError("Кружочек получился больше 12 МБ.")
+        raise make_error("E204", f"circle output > {CIRCLE_MAX_BYTES}")
 
     return out_path
 
@@ -505,7 +519,7 @@ async def download_media(url: str, mode: DownloadMode = "video") -> DownloadResu
 
             if mode == "audio":
                 if raw_path.stat().st_size > MAX_UPLOAD_SIZE_BYTES:
-                    raise RuntimeError("Аудиофайл больше 50 МБ (лимит Telegram).")
+                    raise make_error("E201", f"audio file > {MAX_UPLOAD_SIZE_BYTES}")
                 info = await probe_media(raw_path)
                 dur = int(round(info.duration)) if info.duration else None
                 return DownloadResult(

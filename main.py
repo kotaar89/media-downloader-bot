@@ -26,6 +26,7 @@ from downloader import (
     get_ffmpeg_exe,
     is_short_form,
 )
+from errors import BotError, make_error
 
 logging.basicConfig(
     level=logging.INFO,
@@ -209,17 +210,18 @@ async def _handle_download(message: Message, url: str, mode: DownloadMode, statu
 
         await _safe_delete(status_msg)
 
+    except BotError as exc:
+        logger.warning("Handled BotError for %s (%s): %s", url, mode, exc)
+        await _safe_edit(status_msg, exc.format_for_user())
+
     except TelegramBadRequest as exc:
         logger.error("Telegram API error: %s", exc, exc_info=True)
-        if "VOICE_MESSAGES_FORBIDDEN" in str(exc):
-            err = "❌ В твоих настройках приватности Telegram запрещены кружочки/голосовые."
-        else:
-            err = f"❌ Ошибка Telegram при отправке: {str(exc)[:200]}"
-        await _safe_edit(status_msg, err)
+        code = "E401" if "VOICE_MESSAGES_FORBIDDEN" in str(exc) else "E402"
+        await _safe_edit(status_msg, make_error(code, str(exc)).format_for_user())
 
     except Exception as exc:
-        logger.error("Download error for %s (%s): %s", url, mode, exc, exc_info=True)
-        await _safe_edit(status_msg, f"❌ {str(exc)[:250]}")
+        logger.error("Unexpected download error for %s (%s): %s", url, mode, exc, exc_info=True)
+        await _safe_edit(status_msg, make_error("E500", str(exc)).format_for_user())
 
     finally:
         if result:
