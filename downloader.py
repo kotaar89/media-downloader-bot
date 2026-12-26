@@ -26,8 +26,9 @@ CIRCLE_MAX_BYTES = 12 * 1024 * 1024
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
-_VIDEO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*Video:.*?(\d{2,5})x(\d{2,5})")
-_AUDIO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*Audio:")
+_VIDEO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*Video:\s*([a-z0-9_]+)(.*)")
+_RES_RE = re.compile(r",\s*(\d{2,5})x(\d{2,5})(?:[\s,\[])")
+_AUDIO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*Audio:\s*([a-z0-9_]+)")
 
 _SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
@@ -38,6 +39,9 @@ class MediaProbe:
     width: Optional[int]
     height: Optional[int]
     has_audio: bool
+    vcodec: Optional[str] = None
+    pix_fmt: Optional[str] = None
+    acodec: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -147,12 +151,33 @@ async def probe_media(file_path: Path) -> MediaProbe:
         duration = int(h) * 3600 + int(m) * 60 + float(s)
 
     width = height = None
+    vcodec = pix_fmt = None
     v_match = _VIDEO_STREAM_RE.search(stderr)
     if v_match:
-        width, height = int(v_match.group(1)), int(v_match.group(2))
+        vcodec = v_match.group(1).lower()
+        rest = v_match.group(2)
+        res_m = _RES_RE.search(rest)
+        if res_m:
+            width, height = int(res_m.group(1)), int(res_m.group(2))
+        if "yuv420p(" in rest or ", yuv420p," in rest or ", yuv420p " in rest:
+            pix_fmt = "yuv420p"
+        elif "yuv420p10" in rest:
+            pix_fmt = "yuv420p10"
+        elif "yuv444p" in rest:
+            pix_fmt = "yuv444p"
 
-    has_audio = bool(_AUDIO_STREAM_RE.search(stderr))
-    return MediaProbe(duration=duration, width=width, height=height, has_audio=has_audio)
+    a_match = _AUDIO_STREAM_RE.search(stderr)
+    has_audio = bool(a_match)
+    acodec = a_match.group(1).lower() if a_match else None
+    return MediaProbe(
+        duration=duration,
+        width=width,
+        height=height,
+        has_audio=has_audio,
+        vcodec=vcodec,
+        pix_fmt=pix_fmt,
+        acodec=acodec,
+    )
 
 
 def _classify_ytdlp_error(stderr: str, platform: str) -> BotError:
@@ -291,11 +316,14 @@ async def _download_via_ytdlp(
             ]
         )
     else:
-        # Выбираем лучший MP4, который укладывается в лимит Telegram (50 МБ)
+        # В приоритете H.264 (avc1) + AAC (mp4a) — максимальная совместимость с TikTok/iOS/Android
         cmd.extend(
             [
                 "-f",
                 (
+                    "bv*[ext=mp4][vcodec^=avc1][height<=720][filesize<45M]+ba[ext=m4a][acodec^=mp4a]/"
+                    "bv*[ext=mp4][vcodec^=avc1][height<=720]+ba[ext=m4a]/"
+                    "b[ext=mp4][vcodec^=avc1][height<=720]/"
                     "bv*[ext=mp4][height<=720][filesize<45M]+ba[ext=m4a]/"
                     "bv*[ext=mp4][height<=720]+ba[ext=m4a]/"
                     "b[ext=mp4][height<=720]/"
@@ -344,23 +372,51 @@ async def _download_via_ytdlp(
 
 async def _ensure_mp4_compatible(src: Path, job_dir: Path) -> Path:
     """
-    Если файл не MP4 или больше 49 МБ — перекодирует/сжимает в H.264/AAC MP4
-    под лимит Telegram Bot API (50 МБ).
+    Гарантирует универсальный MP4 (H.264 yuv420p + AAC + faststart) размером <= 49 МБ,
+    чтобы видео без проблем открывалось и загружалось в TikTok, CapCut, iOS и Android.
     """
-    size = src.stat().st_size
-    if src.suffix.lower() == ".mp4" and size <= MAX_UPLOAD_SIZE_BYTES:
-        return src
-
     ffmpeg_exe = get_ffmpeg_exe()
     probe = await probe_media(src)
+    size = src.stat().st_size
+
+    is_universal_codecs = (
+        probe.vcodec == "h264"
+        and probe.pix_fmt == "yuv420p"
+        and (not probe.has_audio or probe.acodec == "aac")
+    )
+
+    # Быстрый путь: кодеки уже H.264/yuv420p + AAC и размер в норме — просто чистый remux с faststart
+    if is_universal_codecs and size <= MAX_UPLOAD_SIZE_BYTES:
+        remux_path = job_dir / "ready.mp4"
+        cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(src),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(remux_path),
+        ]
+        code, _, _ = await _run_proc(cmd, timeout=60)
+        if code == 0 and remux_path.exists() and remux_path.stat().st_size > 0:
+            return remux_path
+        return src
+
+    # Перекодирование из AV1 / HEVC / VP9 / 10-bit / Opus или сжатие > 49 МБ в H.264 + AAC
+    logger.info(
+        "Transcoding to universal H.264/AAC (src vcodec=%s pix_fmt=%s acodec=%s size=%d)",
+        probe.vcodec,
+        probe.pix_fmt,
+        probe.acodec,
+        size,
+    )
     duration = max(probe.duration or 30.0, 1.0)
+    out_path = job_dir / "compatible.mp4"
 
-    # Целевой общий битрейт, чтобы гарантированно влезть в ~45 МБ
-    target_total_kbps = int((45 * 8 * 1024) / duration)
-    audio_kbps = 96
-    video_kbps = max(250, min(2500, target_total_kbps - audio_kbps))
-
-    out_path = job_dir / "compressed.mp4"
+    max_w = 720 if size > MAX_UPLOAD_SIZE_BYTES else 1080
     cmd = [
         ffmpeg_exe,
         "-hide_banner",
@@ -368,34 +424,41 @@ async def _ensure_mp4_compatible(src: Path, job_dir: Path) -> Path:
         "-i",
         str(src),
         "-vf",
-        "scale='min(720,iw)':-2:flags=lanczos",
+        f"scale='trunc(min({max_w},iw)/2)*2':-2:flags=lanczos",
         "-c:v",
         "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
         "-pix_fmt",
         "yuv420p",
         "-preset",
         "fast",
-        "-b:v",
-        f"{video_kbps}k",
-        "-maxrate",
-        f"{int(video_kbps * 1.2)}k",
-        "-bufsize",
-        f"{int(video_kbps * 2)}k",
-        "-c:a",
-        "aac",
-        "-b:a",
-        f"{audio_kbps}k",
-        "-movflags",
-        "+faststart",
-        str(out_path),
     ]
+
+    if size > MAX_UPLOAD_SIZE_BYTES:
+        target_total_kbps = int((45 * 8 * 1024) / duration)
+        audio_kbps = 128
+        video_kbps = max(250, min(2500, target_total_kbps - audio_kbps))
+        cmd.extend(["-b:v", f"{video_kbps}k", "-maxrate", f"{int(video_kbps * 1.2)}k", "-bufsize", f"{int(video_kbps * 2)}k"])
+    else:
+        cmd.extend(["-crf", "23", "-maxrate", "2500k", "-bufsize", "5000k"])
+
+    if probe.has_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"])
+    else:
+        cmd.append("-an")
+
+    cmd.extend(["-movflags", "+faststart", str(out_path)])
+
     code, _, stderr = await _run_proc(cmd, timeout=SUBPROCESS_TIMEOUT_SEC)
     if code != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        logger.error("FFmpeg compress error:\n%s", stderr[-1200:])
-        raise make_error("E301", "ffmpeg compress failed")
+        logger.error("FFmpeg transcode error:\n%s", stderr[-1200:])
+        raise make_error("E301", "ffmpeg transcode to h264/aac failed")
 
     if out_path.stat().st_size > MAX_UPLOAD_SIZE_BYTES:
-        raise make_error("E201", f"compressed file still > {MAX_UPLOAD_SIZE_BYTES}")
+        raise make_error("E201", f"transcoded file still > {MAX_UPLOAD_SIZE_BYTES}")
 
     return out_path
 
